@@ -1,0 +1,25 @@
+[project]
+name = "bookshelf-mcp"
+version = "0.1.0"
+description = "Local hybrid search over your technical epubs, exposed to Claude Code as an MCP server"
+requires-python = ">=3.12"
+dependencies = [
+    "fastembed>=0.4",
+    "lxml>=5.2",
+    "mcp>=2.3,<3",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+bookshelf = "bookshelf.cli:main"
+bookshelf-mcp = "bookshelf.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bookshelf"]
