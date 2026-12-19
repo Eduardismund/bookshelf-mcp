@@ -1,6 +1,6 @@
 # bookshelf-mcp
 
-Ask your own books questions from Claude Code. Drop in DRM-free epubs, and Claude can search them and answer with chapter citations. Everything except the model runs locally.
+Ask your own books questions from Claude Code. Drop in DRM-free epubs or Markdown files, and Claude can search them and answer with chapter citations. Everything except the model runs locally.
 
 ## Setup
 
@@ -13,7 +13,7 @@ cp -r skills/ask-books ~/.claude/skills/    # optional: the /ask-books skill
 ## Add books
 
 ```bash
-cp book.epub ~/data/books/inbox/ai/      # subfolders become tags
+cp book.epub notes.md ~/data/books/inbox/ai/      # subfolders become tags
 uv run bookshelf ingest
 ```
 
@@ -28,13 +28,15 @@ uv run bookshelf list
 uv run bookshelf search "retries for failed tool calls" -t ai
 ```
 
+Markdown: the title comes from front matter `title:`, a single `# heading`, or the file name, and the next heading level becomes chapters. Same-titled Markdown files are kept apart; only identical content counts as a duplicate.
+
 ## How it works
 
-epub → chapters → ~350-word passages → keyword index + local embeddings, all in one SQLite file in `~/data/books`. Searches combine both. Books never go in git.
+epub or Markdown → chapters → ~350-word passages → keyword index + local embeddings, all in one SQLite file in `~/data/books`. Searches combine both. Books never go in git.
 
 ## Safety
 
-Epubs are treated as untrusted: no scripts, no XML entities, no hidden text, no DRM files. Text that looks like a prompt injection is flagged and passed to Claude as a quote, never as an instruction.
+Every file is treated as untrusted: no scripts, no XML entities, no hidden text or HTML comments, no DRM files. Text that looks like a prompt injection is flagged and passed to Claude as a quote, never as an instruction.
 
 ## Tests
 

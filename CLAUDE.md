@@ -12,9 +12,10 @@ Local hybrid search (SQLite FTS5 BM25 + fastembed `bge-small` vectors, fused wit
 ## Layout
 
 - `bookshelf/epub.py`: safe epub parsing (zip limits, no XML entities, hidden text and DRM checks)
+- `bookshelf/markdown.py`: Markdown reader producing the same `Book`/`Block` structure; inline HTML sanitized outside code spans, comments dropped
 - `bookshelf/chunk.py`: blocks → ~350-word passages by section; skips front and back matter
 - `bookshelf/store.py`: SQLite schema, embeddings, hybrid search, tags
-- `bookshelf/ingest.py`: inbox → index; subfolders become tags
+- `bookshelf/ingest.py`: inbox → index; picks a reader by extension (`READERS`); subfolders become tags. A new format = a reader returning `Book`, registered in `READERS`, with tests
 - `bookshelf/server.py`: MCP tools; their docstrings are what the model sees
 - `bookshelf/render.py`: wraps passages in `<book_passage>` as untrusted data
 - `skills/ask-books/SKILL.md`: public, generic copy of the skill; keep it free of personal details

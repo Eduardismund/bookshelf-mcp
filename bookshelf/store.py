@@ -115,14 +115,22 @@ class Store:
         self.db.executescript(SCHEMA)
         self._matrix = None
 
-    def find_book(self, digest: str, slug: str):
+    def find_book(self, digest: str, slug: str | None = None):
+        if slug is None:
+            return self.db.execute("SELECT * FROM books WHERE sha256 = ?", (digest,)).fetchone()
         return self.db.execute("SELECT * FROM books WHERE sha256 = ? OR slug = ?", (digest, slug)).fetchone()
 
-    def add_book(self, title, author, digest, file, warnings, chunks: list[Chunk], vecs: np.ndarray, tags=()) -> int:
+    def unique_slug(self, slug: str) -> str:
+        candidate, n = slug, 2
+        while self.db.execute("SELECT 1 FROM books WHERE slug = ?", (candidate,)).fetchone():
+            candidate, n = f"{slug}-{n}", n + 1
+        return candidate
+
+    def add_book(self, title, author, digest, file, warnings, chunks: list[Chunk], vecs: np.ndarray, tags=(), slug=None) -> int:
         with self.db:
             cur = self.db.execute(
                 "INSERT INTO books (slug, title, author, sha256, file, ingested_at, warnings) VALUES (?,?,?,?,?,?,?)",
-                (slugify(title), title, author, digest, file, time.time(), json.dumps(warnings)),
+                (slug or slugify(title), title, author, digest, file, time.time(), json.dumps(warnings)),
             )
             book_id = cur.lastrowid
             self.db.executemany("INSERT OR IGNORE INTO book_tags VALUES (?,?)", [(book_id, t) for t in tags])
