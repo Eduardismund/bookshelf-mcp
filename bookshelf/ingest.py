@@ -2,11 +2,11 @@ import shutil
 import time
 from pathlib import Path
 
-from .chunk import chunk_book, embed_text
+from .chunk import approx_tokens, chunk_book, chunking, embed_text
 from .epub import UnsafeEpub, read_epub
 from .markdown import SUFFIXES as MD_SUFFIXES
 from .markdown import read_markdown
-from .store import HOME, Store, embed, normalize_tag, sha256, slugify
+from .store import HOME, MAX_MODEL_TOKENS, Store, embed, normalize_tag, sha256, slugify, token_counter
 
 INBOX = HOME / "inbox"
 LIBRARY = HOME / "library"
@@ -46,12 +46,11 @@ def ingest_file(store: Store, path: Path, log=print) -> str:
             store.tag(existing["slug"], add=tags)
         return f"SKIP duplicate of '{existing['title']}'" + (f" (tags merged: {', '.join(tags)})" if tags else "")
     slug = store.unique_slug(slug)
-    chunks = chunk_book(book)
+    store.check_chunking()
+    t = time.time()
+    chunks, vecs, too_long = chunk_and_embed(book, book.title, log)
     if not chunks:
         return f"REJECTED {path.name}: no text extracted"
-    t = time.time()
-    log(f"  embedding {len(chunks)} chunks of '{book.title}'...")
-    vecs = embed([embed_text(book.title, c) for c in chunks])
     LIBRARY.mkdir(parents=True, exist_ok=True)
     dest = LIBRARY / f"{slug}{path.suffix.lower()}"
     shutil.move(str(path), dest)
@@ -60,9 +59,45 @@ def ingest_file(store: Store, path: Path, log=print) -> str:
     msg = f"OK {slug} [{', '.join(tags) or 'untagged'}]: {len(chunks)} chunks, {max(c.chapter_no for c in chunks)} chapters, {time.time() - t:.0f}s"
     if flagged:
         msg += f", {flagged} chunks with instruction-like text (review with `bookshelf flagged {slug}`)"
+    if too_long:
+        msg += f"\n  warning: {too_long} chunks exceed the embedding model's {MAX_MODEL_TOKENS} tokens and are truncated"
     for w in book.warnings:
         msg += f"\n  warning: {w}"
     return msg
+
+
+def chunk_and_embed(book, title: str, log=print):
+    count = token_counter()
+    chunks = chunk_book(book, count)
+    if not chunks:
+        return [], None, 0
+    texts = [embed_text(title, c) for c in chunks]
+    too_long = sum(count(t) > MAX_MODEL_TOKENS for t in texts)
+    log(f"  embedding {len(chunks)} chunks of '{title}'...")
+    return chunks, embed(texts), too_long
+
+
+def reindex(slugs: list[str] | None = None, log=print):
+    store = Store()
+    built = store.meta("chunking")
+    if slugs and built not in (None, store.chunking):
+        raise SystemExit(f"index was chunked with {built}; rechunking only some books would mix settings, run `bookshelf reindex` without books")
+    rows = store.db.execute("SELECT id, slug, title, file FROM books ORDER BY title").fetchall()
+    rows = [r for r in rows if not slugs or r["slug"] in slugs]
+    log(f"rechunking {len(rows)} books with {store.chunking}")
+    for r in rows:
+        t = time.time()
+        path = Path(r["file"] or "")
+        if not path.is_file():
+            log(f"SKIP {r['slug']}: file missing ({path})")
+            continue
+        chunks, vecs, too_long = chunk_and_embed(read_book(path), r["title"], log=lambda m: None)
+        if not chunks:
+            log(f"SKIP {r['slug']}: no text extracted")
+            continue
+        store.replace_chunks(r["id"], chunks, vecs)
+        log(f"OK {r['slug']}: {len(chunks)} chunks, {too_long} truncated, {time.time() - t:.0f}s")
+    store.set_meta("chunking", store.chunking)
 
 
 def ingest(paths: list[Path] | None = None, log=print):

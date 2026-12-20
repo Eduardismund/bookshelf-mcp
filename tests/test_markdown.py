@@ -72,6 +72,7 @@ def test_markdown_with_same_title_is_not_a_duplicate(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ing, "LIBRARY", tmp_path / "library")
     monkeypatch.setattr(ing, "embed", lambda texts: np.ones((len(texts), 384), np.float32))
+    monkeypatch.setattr(ing, "token_counter", lambda: ing.approx_tokens)
     store = Store(tmp_path / "t.db")
     a = write(tmp_path, "# Notes\n\n## A\n\nalpha\n", "a.md")
     b = write(tmp_path, "# Notes\n\n## B\n\nbeta\n", "b.md")

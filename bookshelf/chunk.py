@@ -1,3 +1,4 @@
+import os
 import re
 from dataclasses import dataclass
 
@@ -7,9 +8,14 @@ SKIP_DOCS = re.compile(r"^(praise for|dedication$|index$|colophon$|copyright|(br
 
 BARE_NUMBER = re.compile(r"(chapter\s+)?\d+[.:]?", re.I)
 
-TARGET_WORDS = 350
-MAX_WORDS = 600
-MAX_CODE_WORDS = 900
+TARGET_TOKENS = int(os.environ.get("BOOKSHELF_CHUNK_TARGET", 400))
+MAX_TOKENS = int(os.environ.get("BOOKSHELF_CHUNK_MAX", 480))
+OVERLAP_TOKENS = int(os.environ.get("BOOKSHELF_CHUNK_OVERLAP", 0))
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
+
+
+def chunking() -> str:
+    return f"tokens target={TARGET_TOKENS} max={MAX_TOKENS} overlap={OVERLAP_TOKENS}"
 
 SUSPICIOUS = re.compile(
     r"ignore (all |any )?(the )?(previous|prior|above|earlier) (instructions|prompts?)"
@@ -34,23 +40,44 @@ class Chunk:
     flags: str = ""
 
 
-def _words(s: str) -> int:
-    return len(s.split())
+def approx_tokens(s: str) -> int:
+    return int(len(s.split()) * 1.4) + s.count("\n")
 
 
-def _split_code(text: str) -> list[str]:
+def _pack(units: list[str], sep: str, count, limit: int) -> list[str]:
     out, cur = [], []
-    for line in text.splitlines():
-        cur.append(line)
-        if _words("\n".join(cur)) >= MAX_CODE_WORDS:
-            out.append("\n".join(cur))
+    for u in units:
+        if count(u) > limit:
+            words = u.split(" ")
+            if len(words) > 1:
+                mid = len(words) // 2
+                halves = [" ".join(words[:mid]), " ".join(words[mid:])]
+            else:
+                mid = max(1, len(u) // 2)
+                halves = [u[:mid], u[mid:]]
+            if cur:
+                out.append(sep.join(cur))
+                cur = []
+            out += _pack(halves, " ", count, limit)
+            continue
+        if cur and count(sep.join(cur + [u])) > limit:
+            out.append(sep.join(cur))
             cur = []
+        cur.append(u)
     if cur:
-        out.append("\n".join(cur))
+        out.append(sep.join(cur))
     return out
 
 
-def chunk_book(book: Book) -> list[Chunk]:
+def _split(text: str, kind: str, count, limit: int) -> list[str]:
+    if count(text) <= limit:
+        return [text]
+    if kind == "code":
+        return _pack(text.splitlines(), "\n", count, limit)
+    return _pack(SENTENCE.split(text), " ", count, limit)
+
+
+def chunk_book(book: Book, count=approx_tokens) -> list[Chunk]:
     chunks: list[Chunk] = []
     chapter_no = 0
     for doc in book.docs:
@@ -74,13 +101,23 @@ def chunk_book(book: Book) -> list[Chunk]:
         section = ""
         buf: list[str] = []
         has_code = False
+        carried = 0
 
-        def flush():
-            nonlocal buf, has_code
+        def size(parts):
+            return count("\n\n".join(parts))
+
+        def flush(carry=False):
+            nonlocal buf, has_code, carried
             text = "\n\n".join(buf).strip()
-            if text:
+            if text and len(buf) > carried:
                 chunks.append(Chunk(len(chunks), chapter_no, chapter, section, "code" if has_code else "text", text))
-            buf, has_code = [], False
+            tail = []
+            if carry and OVERLAP_TOKENS and not has_code and len(buf) > carried:
+                for part in reversed(buf[1:]):
+                    if size([part] + tail) > OVERLAP_TOKENS:
+                        break
+                    tail.insert(0, part)
+            buf, has_code, carried = tail, False, len(tail)
 
         for b in doc.blocks:
             if b is first_heading or b is title_heading:
@@ -92,15 +129,15 @@ def chunk_book(book: Book) -> list[Chunk]:
                 else:
                     buf.append(f"### {b.text}")
                 continue
-            pieces = _split_code(b.text) if b.kind == "code" else [b.text]
-            for p in pieces:
+            fence = 8 if b.kind == "code" else 0
+            for p in _split(b.text, b.kind, count, MAX_TOKENS - fence):
                 p = f"```\n{p}\n```" if b.kind == "code" else p
-                if buf and _words("\n".join(buf)) + _words(p) > MAX_WORDS:
-                    flush()
+                if buf and size(buf + [p]) > MAX_TOKENS:
+                    flush(carry=True)
                 buf.append(p)
                 has_code = has_code or b.kind == "code"
-                if _words("\n".join(buf)) >= TARGET_WORDS and b.kind != "code":
-                    flush()
+                if size(buf) >= TARGET_TOKENS and b.kind != "code":
+                    flush(carry=True)
         flush()
     for c in chunks:
         if SUSPICIOUS.search(c.text):
@@ -110,4 +147,4 @@ def chunk_book(book: Book) -> list[Chunk]:
 
 def embed_text(book_title: str, c: Chunk) -> str:
     head = " > ".join(x for x in (book_title, c.chapter, c.section) if x)
-    return f"{head}\n\n{c.text}"
+    return f"{head[:200]}\n\n{c.text}"

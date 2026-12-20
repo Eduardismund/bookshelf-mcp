@@ -5,27 +5,29 @@ Local hybrid search (SQLite FTS5 BM25 + fastembed `bge-small` vectors, fused wit
 ## Commands
 
 - `uv run pytest`: tests, keep them passing
-- `uv run python -m evals.run`: retrieval recall@k and MRR; rerun after any chunking or search change
-- `uv run bookshelf ingest | list | search | tag | chapters | flagged | remove`: CLI
+- `uv run python -m evals.run [--split dev|test]`: retrieval hit rate@1/@5 and MRR per mode and question style; rerun after any chunking or search change
+- `uv run python -m evals.tune [--rerank]`: compare fusion weights and rerankers on dev
+- `uv run bookshelf ingest | reindex | list | search | tag | chapters | flagged | remove`: CLI
 - `uv run bookshelf-mcp`: the server (stdio)
 
 ## Layout
 
 - `bookshelf/epub.py`: safe epub parsing (zip limits, no XML entities, hidden text and DRM checks)
 - `bookshelf/markdown.py`: Markdown reader producing the same `Book`/`Block` structure; inline HTML sanitized outside code spans, comments dropped
-- `bookshelf/chunk.py`: blocks → ~350-word passages by section; skips front and back matter
-- `bookshelf/store.py`: SQLite schema, embeddings, hybrid search, tags
+- `bookshelf/chunk.py`: blocks → passages by section, sized in embedding-model tokens (`BOOKSHELF_CHUNK_TARGET/MAX/OVERLAP`) so none is truncated; skips front and back matter
+- `bookshelf/store.py`: SQLite schema, embeddings, weighted RRF hybrid search, optional reranker, tags; `meta` records the model and chunking the index was built with
 - `bookshelf/ingest.py`: inbox → index; picks a reader by extension (`READERS`); subfolders become tags. A new format = a reader returning `Book`, registered in `READERS`, with tests
 - `bookshelf/server.py`: MCP tools; their docstrings are what the model sees
 - `bookshelf/render.py`: wraps passages in `<book_passage>` as untrusted data
 - `skills/ask-books/SKILL.md`: public, generic copy of the skill; keep it free of personal details
-- `evals/questions.jsonl`: one question per line with `accept`, a list of `[book slug, chapter substring]` pairs; accept every chapter that genuinely answers it, and never add a pair just to turn a miss into a hit
+- `evals/questions.jsonl`: one question per line with `accept` (`[book slug, chapter substring]` pairs), `split` (`dev` or `test`) and `style` (`textbook` wording or `problem` wording). Accept every chapter that genuinely answers it, judged from a pool of all three modes' results, and never add a pair just to turn a miss into a hit
 
 ## Rules
 
 - Book data lives in `~/data/books` (`BOOKSHELF_HOME`), never in the repo: no epubs, no `.db`, no book text in tests or evals.
 - Epubs are untrusted input. Never extract them to disk, resolve XML entities or render scripts, and never weaken a check in `epub.py` without a test.
 - Stay source-agnostic: take titles from metadata, never from file names, and keep no store- or person-specific code.
-- Changing chunking or the embedding model means re-ingesting: `bookshelf remove` each book, move `library/*.epub` back to `inbox/`, `bookshelf ingest`.
+- Changing chunking settings means `bookshelf reindex` (rechunks every book from `library/`); the index refuses a mismatched model or chunking. Try settings on a copy of the index first (`BOOKSHELF_HOME` pointing at a scratch dir).
+- Tune only on the `dev` split; look at `test` once per decision, and never move a question between splits.
 - mcp SDK is 2.x (`MCPServer`, not `FastMCP`).
 - Minimal comments, no docstrings except on MCP tools.

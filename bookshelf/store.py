@@ -3,19 +3,30 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
+from functools import wraps
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
 
-from .chunk import Chunk, embed_text
+from .chunk import Chunk, chunking, embed_text
 
 HOME = Path(os.environ.get("BOOKSHELF_HOME", Path.home() / "data" / "books"))
 DB_PATH = HOME / "index" / "bookshelf.db"
 MODEL = os.environ.get("BOOKSHELF_MODEL", "BAAI/bge-small-en-v1.5")
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 RRF_K = 60
+KEYWORD_WEIGHT = float(os.environ.get("BOOKSHELF_KEYWORD_WEIGHT", 1.0))
+VECTOR_WEIGHT = float(os.environ.get("BOOKSHELF_VECTOR_WEIGHT", 1.0))
+RERANKER = os.environ.get("BOOKSHELF_RERANKER", "")
+RERANK_POOL = 30
+STOPWORDS = frozenset(
+    "a an and are as at be but by can do does for from how i if in into is it its me my of on or should so that the "
+    "their them then there these they this to was we what when where which who why will with you your".split()
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS books (
@@ -41,6 +52,10 @@ CREATE TABLE IF NOT EXISTS chunks (
     vec BLOB
 );
 CREATE INDEX IF NOT EXISTS chunks_book ON chunks(book_id, ord);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS book_tags (
     book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     tag TEXT NOT NULL,
@@ -86,8 +101,35 @@ def embedder():
     return _embedder
 
 
+_counter = None
+MAX_MODEL_TOKENS = 512
+
+
+def token_counter():
+    global _counter
+    if _counter is None:
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_str(embedder().model.tokenizer.to_str())
+        tok.no_truncation()
+        tok.no_padding()
+        _counter = lambda s: len(tok.encode(s).ids)
+    return _counter
+
+
+_rerankers = {}
+
+
+def reranker(name: str):
+    if name not in _rerankers:
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+        _rerankers[name] = TextCrossEncoder(name, cache_dir=str(Path.home() / ".cache" / "fastembed"))
+    return _rerankers[name]
+
+
 def embed(texts: list[str]) -> np.ndarray:
-    vecs = np.array(list(embedder().embed(texts, batch_size=32)), dtype=np.float32)
+    vecs = np.array(list(embedder().embed(texts, batch_size=64)), dtype=np.float32)
     return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
 
 
@@ -106,27 +148,85 @@ class Hit:
     score: float
 
 
+class ModelMismatch(RuntimeError):
+    pass
+
+
+class ChunkingMismatch(RuntimeError):
+    pass
+
+
+def _locked(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class Store:
-    def __init__(self, path: Path = DB_PATH):
+    def __init__(self, path: Path = DB_PATH, model: str | None = None, chunks: str | None = None):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.library = path.parent.parent / "library"
+        self.model = model or MODEL
+        self.chunking = chunks or chunking()
+        self._lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
         self._matrix = None
+        self._version = None
 
+    @_locked
+    def meta(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    @_locked
+    def set_meta(self, key: str, value: str):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+
+    @_locked
+    def check_model(self):
+        built = self.meta("model")
+        if built is None:
+            self.set_meta("model", self.model)
+        elif built != self.model:
+            raise ModelMismatch(
+                f"index was built with {built} but BOOKSHELF_MODEL is {self.model}; "
+                "use the original model, or rebuild the index with the new one"
+            )
+
+    @_locked
+    def check_chunking(self):
+        built = self.meta("chunking")
+        if built is None:
+            self.set_meta("chunking", self.chunking)
+        elif built != self.chunking:
+            raise ChunkingMismatch(
+                f"index was chunked with {built} but the current settings are {self.chunking}; "
+                "restore the settings, or run `bookshelf reindex` to rechunk every book"
+            )
+
+    @_locked
     def find_book(self, digest: str, slug: str | None = None):
         if slug is None:
             return self.db.execute("SELECT * FROM books WHERE sha256 = ?", (digest,)).fetchone()
         return self.db.execute("SELECT * FROM books WHERE sha256 = ? OR slug = ?", (digest, slug)).fetchone()
 
+    @_locked
     def unique_slug(self, slug: str) -> str:
         candidate, n = slug, 2
         while self.db.execute("SELECT 1 FROM books WHERE slug = ?", (candidate,)).fetchone():
             candidate, n = f"{slug}-{n}", n + 1
         return candidate
 
+    @_locked
     def add_book(self, title, author, digest, file, warnings, chunks: list[Chunk], vecs: np.ndarray, tags=(), slug=None) -> int:
+        self.check_model()
+        self.check_chunking()
         with self.db:
             cur = self.db.execute(
                 "INSERT INTO books (slug, title, author, sha256, file, ingested_at, warnings) VALUES (?,?,?,?,?,?,?)",
@@ -134,22 +234,39 @@ class Store:
             )
             book_id = cur.lastrowid
             self.db.executemany("INSERT OR IGNORE INTO book_tags VALUES (?,?)", [(book_id, t) for t in tags])
-            self.db.executemany(
-                "INSERT INTO chunks (book_id, ord, chapter_no, chapter, section, kind, text, flags, vec) VALUES (?,?,?,?,?,?,?,?,?)",
-                [
-                    (book_id, c.ord, c.chapter_no, c.chapter, c.section, c.kind, c.text, c.flags, v.tobytes())
-                    for c, v in zip(chunks, vecs)
-                ],
-            )
+            self._insert_chunks(book_id, chunks, vecs)
         self._matrix = None
         return book_id
 
-    def remove_book(self, slug: str) -> bool:
-        with self.db:
-            n = self.db.execute("DELETE FROM books WHERE slug = ?", (slug,)).rowcount
-        self._matrix = None
-        return n > 0
+    def _insert_chunks(self, book_id: int, chunks: list[Chunk], vecs: np.ndarray):
+        self.db.executemany(
+            "INSERT INTO chunks (book_id, ord, chapter_no, chapter, section, kind, text, flags, vec) VALUES (?,?,?,?,?,?,?,?,?)",
+            [(book_id, c.ord, c.chapter_no, c.chapter, c.section, c.kind, c.text, c.flags, v.tobytes()) for c, v in zip(chunks, vecs)],
+        )
 
+    @_locked
+    def replace_chunks(self, book_id: int, chunks: list[Chunk], vecs: np.ndarray):
+        self.check_model()
+        with self.db:
+            self.db.execute("DELETE FROM chunks WHERE book_id = ?", (book_id,))
+            self._insert_chunks(book_id, chunks, vecs)
+        self._matrix = None
+
+    @_locked
+    def remove_book(self, slug: str) -> bool:
+        row = self.db.execute("SELECT file FROM books WHERE slug = ?", (slug,)).fetchone()
+        if row is None:
+            return False
+        with self.db:
+            self.db.execute("DELETE FROM books WHERE slug = ?", (slug,))
+        self._matrix = None
+        if row["file"]:
+            f = Path(row["file"])
+            if f.resolve().is_relative_to(self.library.resolve()):
+                f.unlink(missing_ok=True)
+        return True
+
+    @_locked
     def tag(self, slug: str, add=(), remove=()) -> bool:
         row = self.db.execute("SELECT id FROM books WHERE slug = ?", (slug,)).fetchone()
         if row is None:
@@ -159,6 +276,7 @@ class Store:
             self.db.executemany("DELETE FROM book_tags WHERE book_id = ? AND tag = ?", [(row["id"], normalize_tag(t)) for t in remove])
         return True
 
+    @_locked
     def slugs_with_tags(self, tags: list[str]) -> list[str]:
         tags = [normalize_tag(t) for t in tags]
         return [
@@ -170,6 +288,7 @@ class Store:
             )
         ]
 
+    @_locked
     def books(self, tags: list[str] | None = None):
         rows = self.db.execute(
             """SELECT b.slug, b.title, b.author, b.warnings,
@@ -182,6 +301,7 @@ class Store:
             rows = [r for r in rows if r["slug"] in keep]
         return rows
 
+    @_locked
     def chapters(self, slug: str):
         return self.db.execute(
             """SELECT c.chapter_no, c.chapter, COUNT(*) AS chunks, GROUP_CONCAT(DISTINCT c.section) AS sections
@@ -191,6 +311,9 @@ class Store:
         ).fetchall()
 
     def _load_matrix(self):
+        version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._version:
+            self._matrix, self._version = None, version
         if self._matrix is None:
             rows = self.db.execute("SELECT c.id, b.slug, c.vec FROM chunks c JOIN books b ON b.id = c.book_id").fetchall()
             ids = np.array([r["id"] for r in rows], dtype=np.int64)
@@ -199,8 +322,8 @@ class Store:
             self._matrix = (ids, slugs, mat)
         return self._matrix
 
-    def _fts(self, query: str, books: list[str] | None, n: int) -> list[int]:
-        terms = [t for t in re.findall(r"\w+", query.lower()) if len(t) > 1]
+    def _fts(self, query: str, books: list[str] | None, n: int, stopwords: bool = True) -> list[int]:
+        terms = [t for t in re.findall(r"\w+", query.lower()) if len(t) > 1 and not (stopwords and t in STOPWORDS)]
         if not terms:
             return []
         match = " OR ".join(f'"{t}"' for t in terms)
@@ -213,41 +336,75 @@ class Store:
         sql += " ORDER BY bm25(chunks_fts, 1.0, 2.0, 2.0) LIMIT ?"
         return [r[0] for r in self.db.execute(sql, args + [n])]
 
-    def _vector(self, query: str, books: list[str] | None, n: int) -> list[int]:
+    def _vector(self, query: str, books: list[str] | None, n: int, as_passage: bool = False) -> list[int]:
         ids, slugs, mat = self._load_matrix()
         if not len(ids):
             return []
-        q = embed([QUERY_PREFIX + query])[0]
+        self.check_model()
+        q = embed([query if as_passage else QUERY_PREFIX + query])[0]
         scores = mat @ q
         if books:
             scores = np.where(np.isin(slugs, books), scores, -np.inf)
         top = np.argsort(-scores)[:n]
         return [int(ids[i]) for i in top if np.isfinite(scores[i])]
 
-    def search(self, query: str, books: list[str] | None = None, k: int = 8, mode: str = "hybrid", tags: list[str] | None = None) -> list[Hit]:
+    @_locked
+    def search(
+        self,
+        query: str | list[str],
+        books: list[str] | None = None,
+        k: int = 8,
+        mode: str = "hybrid",
+        tags: list[str] | None = None,
+        weights: tuple[float, float] | None = None,
+        rerank: str | None = None,
+        stopwords: bool = True,
+        hyde: str | None = None,
+    ) -> list[Hit]:
         if tags:
             tagged = self.slugs_with_tags(tags)
             books = [b for b in books if b in tagged] if books else tagged
             if not books:
                 return []
+        kw_weight, vec_weight = weights or (KEYWORD_WEIGHT, VECTOR_WEIGHT)
+        rerank = RERANKER if rerank is None else rerank
         pool = max(50, k * 5)
+        queries = [query] if isinstance(query, str) else [q for q in query if q.strip()]
+        lists = []
+        for q in queries:
+            if mode in ("hybrid", "keyword"):
+                lists.append((kw_weight, self._fts(q, books, pool, stopwords)))
+            if mode in ("hybrid", "vector"):
+                lists.append((vec_weight, self._vector(q, books, pool)))
+        if hyde and mode in ("hybrid", "vector"):
+            lists.append((vec_weight, self._vector(hyde, books, pool, as_passage=True)))
         ranked = {}
-        if mode in ("hybrid", "keyword"):
-            for r, cid in enumerate(self._fts(query, books, pool)):
-                ranked[cid] = ranked.get(cid, 0.0) + 1.0 / (RRF_K + r + 1)
-        if mode in ("hybrid", "vector"):
-            for r, cid in enumerate(self._vector(query, books, pool)):
-                ranked[cid] = ranked.get(cid, 0.0) + 1.0 / (RRF_K + r + 1)
-        best = sorted(ranked.items(), key=lambda x: -x[1])[:k]
-        return [self.get(cid, score) for cid, score in best]
+        for weight, ids in lists:
+            for r, cid in enumerate(ids):
+                ranked[cid] = ranked.get(cid, 0.0) + weight / (RRF_K + r + 1)
+        query = queries[0] if queries else ""
+        hits = (self.get(cid, score) for cid, score in sorted(ranked.items(), key=lambda x: -x[1]))
+        hits = (h for h in hits if h is not None)
+        if not rerank:
+            return list(islice(hits, k))
+        candidates = list(islice(hits, max(k, RERANK_POOL)))
+        docs = [" > ".join(x for x in (h.chapter, h.section) if x) + "\n\n" + h.text for h in candidates]
+        scores = list(reranker(rerank).rerank(query, docs, batch_size=16))
+        for h, sc in zip(candidates, scores):
+            h.score = float(sc)
+        return sorted(candidates, key=lambda h: -h.score)[:k]
 
-    def get(self, cid: int, score: float = 0.0) -> Hit:
+    @_locked
+    def get(self, cid: int, score: float = 0.0) -> Hit | None:
         r = self.db.execute(
             """SELECT c.*, b.slug, b.title, b.author FROM chunks c JOIN books b ON b.id = c.book_id WHERE c.id = ?""",
             (cid,),
         ).fetchone()
+        if r is None:
+            return None
         return Hit(r["id"], r["slug"], r["title"], r["author"], r["chapter_no"], r["chapter"], r["section"], r["kind"], r["text"], r["flags"] or "", score)
 
+    @_locked
     def around(self, cid: int, before: int, after: int) -> list[Hit]:
         r = self.db.execute("SELECT book_id, ord FROM chunks WHERE id = ?", (cid,)).fetchone()
         if r is None:
@@ -258,6 +415,7 @@ class Store:
         ).fetchall()
         return [self.get(x["id"]) for x in rows]
 
+    @_locked
     def chapter(self, slug: str, chapter_no: int, offset: int, limit: int) -> tuple[list[Hit], int]:
         rows = self.db.execute(
             """SELECT c.id FROM chunks c JOIN books b ON b.id = c.book_id
