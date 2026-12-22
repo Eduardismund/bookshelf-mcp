@@ -7,7 +7,7 @@ Ask your own books questions from Claude Code. Drop in DRM-free epubs or Markdow
 ```bash
 uv sync
 claude mcp add --scope user bookshelf -- uv run --directory "$PWD" bookshelf-mcp
-cp -r skills/ask-books ~/.claude/skills/    # optional: the /ask-books skill
+cp -r skills/* ~/.claude/skills/            # optional: the skills below
 ```
 
 ## Add books
@@ -29,6 +29,15 @@ uv run bookshelf search "retries for failed tool calls" -t ai
 ```
 
 Markdown: the title comes from front matter `title:`, a single `# heading`, or the file name, and the next heading level becomes chapters. Same-titled Markdown files are kept apart; only identical content counts as a duplicate.
+
+## Skills
+
+| Skill | Starts from | Does |
+|---|---|---|
+| `/ask-books` | a question | answers from the books with citations, applied to the current repo |
+| `/study-books` | a topic | Socratic course: one question at a time, graded against the passages, terminology and drift checks, ASCII diagrams, progress and spaced review in `~/knowledge/study/` |
+| `/study-code` | your repo | maps the concepts the code uses, rates each 0–5 against the books, ranks improvements, brainstorms, can quiz you on your own code; saved in `~/knowledge/code/` |
+| `/build-from-books` | an idea | finds and vets an active open-source repo where the idea is missing (license, AI policy, merge record), proposes builds with a measurement, forks on approval; log in `~/knowledge/build/` |
 
 ## How it works
 

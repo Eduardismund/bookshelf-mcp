@@ -19,7 +19,7 @@ Local hybrid search (SQLite FTS5 BM25 + fastembed `bge-small` vectors, fused wit
 - `bookshelf/ingest.py`: inbox → index; picks a reader by extension (`READERS`); subfolders become tags. A new format = a reader returning `Book`, registered in `READERS`, with tests
 - `bookshelf/server.py`: MCP tools; their docstrings are what the model sees
 - `bookshelf/render.py`: wraps passages in `<book_passage>` as untrusted data
-- `skills/ask-books/SKILL.md`: public, generic copy of the skill; keep it free of personal details
+- `skills/*/SKILL.md`: public, generic copies of the skills (ask-books, study-books, study-code, build-from-books); keep them free of personal details
 - `evals/questions.jsonl`: one question per line with `accept` (`[book slug, chapter substring]` pairs), `split` (`dev` or `test`) and `style` (`textbook` wording or `problem` wording). Accept every chapter that genuinely answers it, judged from a pool of all three modes' results, and never add a pair just to turn a miss into a hit
 
 ## Rules
